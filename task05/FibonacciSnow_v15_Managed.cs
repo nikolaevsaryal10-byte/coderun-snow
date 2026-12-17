@@ -1,0 +1,664 @@
+// CodeRun Snow #5. Digits are stored least significant first: every
+// simple path may be traversed backwards. Only .NET 8 APIs are used.
+using System;
+using System.IO;
+using System.Numerics;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics;
+using System.Runtime.Intrinsics.X86;
+using V=System.Runtime.Intrinsics.Vector512<ulong>;
+[assembly: System.Diagnostics.Debuggable(System.Diagnostics.DebuggableAttribute.DebuggingModes.IgnoreSymbolStoreSequencePoints)]
+static class Program
+{
+    const MethodImplOptions Hot=MethodImplOptions.AggressiveOptimization, Inline=MethodImplOptions.AggressiveInlining;
+    // There are 1914 words through 400 digits. No one digit occurs more
+    // than 59 times in any of them, so frequency counts can saturate at 127.
+    const int Cap=1920,Stride=400,Words=32,ProbeCount=384;
+    static readonly byte[] digits=new byte[Cap*Stride];
+    static readonly int[] length=new int[Cap], count=new int[10], hits=new int[Cap];
+    static readonly bool[] simple=new bool[Cap];
+    static readonly int[] pivot=new int[Cap],second=new int[Cap];
+    static readonly byte[] board=new byte[512];
+    static readonly V[] mask=new V[10], halo=new V[10], twice=new V[10], half=new V[200], origin=new V[200], reach=new V[400];
+    static readonly ulong[] live=new ulong[Words], freq=new ulong[10*128*Words];
+    static readonly int[] key=new int[ProbeCount];
+    static readonly ulong[] rejects=new ulong[ProbeCount/3*8*Words];
+    static readonly ulong[] used=new ulong[8];
+    static byte[] src=new byte[1<<23];
+    static readonly byte[] dst=new byte[65536];
+    static int p,w,n,limit,nf,found;
+    static readonly Stream output=Console.OpenStandardOutput();
+    [MethodImpl(Inline)]
+    static ref T A<T>(T[] data,int i)=>ref Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(data),i);
+
+    // Reversal-equivalent 4-grams from the Fibonacci words of length <=400,
+    // greedily ranked by uncovered words and expected absence in a square.
+    // They are only necessary conditions, never a source of final answers.
+    static readonly int[] patterns=new int[]{
+        2828,4545,2127,6769,5559,303,373,4256,706,5256,434,6669,201,1171,1919,3646,
+        1615,6568,1383,1019,2727,585,676,1161,909,1213,1363,7978,505,3767,6666,7969,
+        4224,4048,1,2323,3939,106,2026,521,904,4447,3539,2724,571,806,1875,3434,
+        3078,2898,7189,703,1418,1112,6266,828,2585,1818,6366,4087,1318,2326,2494,838,
+        4894,4169,607,3464,4247,797,1595,7077,6979,2949,5919,1791,3737,2049,3834,212,
+        1088,4185,7577,1519,2123,5507,7838,1439,7949,6267,2969,1077,3438,4118,1014,4505,
+        7778,1972,6867,5245,4484,3238,5388,2613,413,6768,4309,1215,4494,5658,1613,929,
+        2253,7997,2818,4139,1232,6269,3075,6809,1781,7297,3549,205,7849,1986,2774,4969,
+        6467,6169,802,1807,1636,2457,1039,3234,6268,1085,196,4137,3415,3057,10,1485,
+        3204,924,4595,6188,3965,4755,2267,7948,473,4197,1673,3039,5169,35,89,8489,
+        3999,8189,1313,1792,7028,6009,4728,1766,5757,2715,2225,365,845,2415,3593,1989,
+        536,3717,874,2069,908,2645,5057,4676,8289,1111,1514,1045,338,598,392,7298,
+        5385,3094,1505,353,2504,99,2643,1512,2178,2075,2578,805,2574,8008,4787,355,
+        2043,6829,1016,3985,6838,1964,1187,2307,2053,643,68,343,4939,7999,5657,2128,
+        1322,3449,4546,2459,7008,2096,2223,4807,2334,8079,1903,2098,3359,926,404,1393,
+        4229,3343,776,11,3178,4917,3566,747,2193,419,3639,2616,7,3815,471,1125,
+        375,2027,5868,7798,821,5748,3859,7187,238,1434,7248,2274,4846,994,2036,1629,
+        1433,3258,1719,956,7777,5708,5986,8458,824,2768,8809,1408,103,1618,2529,141,
+        2258,3788,1305,8018,7239,4746,1842,387,1044,518,3937,4356,220,3228,6707,209,
+        2704,1217,5299,686,260,817,4578,7027,7939,496,7528,1252,6677,9249,7229,50,
+        1884,3806,3295,6418,1976,4979,6276,3995,880,3035,1176,6757,1056,9789,1836,4626,
+        2064,4919,713,3835,8309,1454,295,584,707,363,3279,402,2926,3217,102,1999,
+        3818,1612,2187,1104,3049,6209,6557,3278,3366,711,873,6257,2445,3908,1258,4848,
+        6798,7889,1569,1164,4024,4334,5099,3018,7819,1188,7167,5937,1406,3817,250,2915,
+    };
+    [MethodImpl(Inline)]
+    static int Gram(int a,int b,int c,int d)=>(a*10+b+(a==c?100:0))|((d*10+c+(d==b?100:0))<<8);
+    [MethodImpl(Inline)]
+    static int Probe(int a,int b,int c,int d,int e)=>(a*10+b+(a==c?100:0))|((e*10+d+(e==c?100:0))<<8)|(c<<16);
+
+    [MethodImpl(Hot)]
+    static void Precompute(int cells)
+    {
+        int[] index=new int[10000];
+        for(int i=0;i<patterns.Length;i++)
+        {
+            int k=patterns[i],a=k/1000,b=k/100%10,c=k/10%10,d=k%10;
+            index[k]=index[d*1000+c*100+b*10+a]=i+1;
+            key[i]=Vector512.IsHardwareAccelerated?Gram(a,b,c,d):Code(a,b,c,d);
+        }
+        int[] prev=new int[105],cur=new int[105],cnt=new int[10];
+        prev[0]=cur[0]=1;int chunks=1;
+        for(int id=0;id<Cap;id++)
+        {
+            int off=id*Stride,at=off;
+            for(int j=0;j<chunks;j++)
+            {
+                int x=cur[j];
+                if(j+1<chunks)
+                {
+                    digits[at++]=(byte)(x%10);x/=10;
+                    digits[at++]=(byte)(x%10);x/=10;
+                    digits[at++]=(byte)(x%10);x/=10;
+                    digits[at++]=(byte)x;
+                }
+                else do{digits[at++]=(byte)(x%10);x/=10;}while(x!=0);
+            }
+            int m=at-off;if(m>cells)break;
+            nf=id+1;length[id]=m;
+            Array.Clear(cnt);
+            int seen=0;bool unique=true;
+            int first=-1,last=-1,score=-1000;
+            for(int j=off;j<at;j++)
+            {
+                int digit=digits[j], bit=1<<(digit+10*(j&1));
+                if((seen&bit)!=0)unique=false;
+                seen|=bit;cnt[digit]++;
+                if(j>=off+3)
+                {
+                    int d=digits[j],c=digits[j-1],b=digits[j-2],a=digits[j-3];
+                    if(!Vector512.IsHardwareAccelerated)windows[j]=Code(a,b,c,d);
+                    int ix=index[a*1000+b*100+c*10+d]-1;
+                    if(ix>=0)
+                    {
+                        int ptr=((ix/3*8)+(1<<(ix%3)))*Words+(id>>6);
+                        rejects[ptr]|=1UL<<id;
+                    }
+                    if(j>=off+4)
+                    {
+                        int x=digits[j-4],merit=(a!=c?16:0)+(x!=b?1:0)+(d!=b?1:0)+(x!=d?1:0);
+                        if(ix>=0||index[x*1000+a*100+b*10+c]!=0)merit-=32;
+                        if(merit>score){score=merit;first=j;}
+                        if(a!=c && x!=b && d!=b)last=j;
+                    }
+                }
+            }
+            for(int d=0;d<10;d++)
+                freq[((128*d+cnt[d])*Words)+(id>>6)]|=1UL<<id;
+            simple[id]=unique;
+            if(m==4)pivot[id]=Gram(digits[off],digits[off+1],digits[off+2],digits[off+3]);
+            if(m>=5)
+            {
+                pivot[id]=Probe(digits[first-4],digits[first-3],digits[first-2],digits[first-1],digits[first]);
+                if(m>=8)
+                {
+                    if(last<0||Math.Abs(last-first)<3)last=(first-off>m/2+1)?off+4:at-1;
+                    second[id]=Probe(digits[last-4],digits[last-3],digits[last-2],digits[last-1],digits[last]);
+                }
+            }
+            int carry=0;
+            for(int i=0;i<chunks;i++)
+            {
+                int t=cur[i]+prev[i]+carry;
+                carry=t>=10000?1:0;prev[i]=t-carry*10000;
+            }
+            if(carry!=0)prev[chunks++]=carry;
+            var tmp=prev;prev=cur;cur=tmp;
+        }
+        for(int d=0;d<10;d++)for(int j=1;j<128;j++)
+            for(int i=(d*128+j)*Words;i<(d*128+j+1)*Words;i++)freq[i]|=freq[i-Words];
+        for(int x=0;x<ProbeCount/3;x++)for(int i=1;i<8;i++)
+        {
+            int a=(x*8+i)*Words,b=(x*8+(i&(i-1)))*Words,d=(x*8+(i&-i))*Words;
+            for(int j=0;j<Words;j++)rejects[a+j]=rejects[b+j]|rejects[d+j];
+        }
+    }
+
+    [MethodImpl(Inline)] static int Num()
+    {
+        while(src[p]<=32)p++;
+        int z=src[p++]-48;while(src[p]>32)z=z*10+src[p++]-48;return z;
+    }
+    [MethodImpl(Inline)]
+    static void Put(int x)
+    {
+        if(w>=65000){output.Write(dst,0,w);w=0;}
+        if(x>=1000){dst[w++]=(byte)(48+x/1000);x%=1000;dst[w++]=(byte)(48+x/100);x%=100;dst[w++]=(byte)(48+x/10);dst[w++]=(byte)(48+x%10);return;}
+        if(x>=100){dst[w++]=(byte)(48+x/100);x%=100;dst[w++]=(byte)(48+x/10);}
+        else if(x>=10)dst[w++]=(byte)(48+x/10);
+        dst[w++]=(byte)(48+x%10);
+    }
+
+    // The fingerprint selects one slot, not an answer. Verify the complete
+    // raw grid including row separators before reusing a solved board.
+    static readonly int[] savedAt=new int[1024], span=new int[1024], dim=new int[1024];
+    static readonly ushort[] memo=new ushort[1024*128];
+    [MethodImpl(Hot)]
+    static void Cached()
+    {
+        int start=p,m=n*n;
+        ulong h=Unsafe.ReadUnaligned<ulong>(ref A(src,start)) ^
+            BitOperations.RotateLeft(Unsafe.ReadUnaligned<ulong>(ref A(src,start+m/2)),21) ^
+            BitOperations.RotateLeft(Unsafe.ReadUnaligned<ulong>(ref A(src,start+m-8)),42);
+        int slot=(int)((h*0x9E3779B97F4A7C15UL)>>54);
+        int cnt=span[slot],at=slot*128;
+        if(dim[slot]==n && p+cnt<=src.Length &&
+           src.AsSpan(start,cnt).SequenceEqual(src.AsSpan(savedAt[slot],cnt)))
+        {
+            p+=cnt;
+            found=memo[at];
+            for(int j=0;j<found;j++)hits[j]=memo[at+1+j];
+            return;
+        }
+        Large();
+        if(found<128)
+        {
+            savedAt[slot]=start;span[slot]=p-start;dim[slot]=n;
+            memo[at]=(ushort)found;
+            for(int j=0;j<found;j++)memo[at+1+j]=(ushort)hits[j];
+        }
+    }
+
+    [MethodImpl(Hot)]
+    static void Main()
+    {
+        var input=Console.OpenStandardInput();int r=0;
+        while(true)
+        {
+            if(r+16>=src.Length)Array.Resize(ref src,src.Length*2);
+            int b=input.Read(src,r,src.Length-r-16);if(b==0)break;r+=b;
+        }
+        int t=Num(),save=p,side=0;
+        for(int i=0;i<t;i++)
+        {
+            int m=Num();side=Math.Max(side,m);if(side==20)break;
+            for(int y=0;y<m;y++){while(src[p]<=32)p++;p+=m;}
+        }
+        p=save;Precompute(side*side);
+        for(int i=0;i<t;i++)
+        {
+            n=Num();found=0;
+            if(n<=7)Small();else Cached();
+            Put(found);
+            for(int j=0;j<found;j++){dst[w++]=32;Put(hits[j]+1);}
+            dst[w++]=10;
+        }
+        output.Write(dst,0,w);
+    }
+
+    // For an undirected middle edge b-c, extend each end to any other
+    // neighbor. The two outer cells are different by checkerboard color.
+    // The tenth digit is an off-board sentinel: no legal word can ask for it.
+    static readonly ushort[] next=new ushort[1100];
+    static readonly int[] windows=Vector512.IsHardwareAccelerated?null:new int[Cap*Stride];
+    [MethodImpl(Inline)]
+    static int Code(int a,int b,int c,int d)=>(((10*b+c)*11+a)<<16)|(1<<d);
+    [MethodImpl(Inline)]
+    static bool Present(int k)=>(A(next,k>>16)&k)!=0;
+    [MethodImpl(Inline)]
+    static void Link(int u,int v,int a,int b,int c,int x,int y,int z)
+    {
+        int left=(10*u+v)*11,right=(10*v+u)*11;
+        ushort q=(ushort)((1<<x)|(1<<y)|(1<<z));
+        ushort r=(ushort)((1<<a)|(1<<b)|(1<<c));
+        A(next,left+a)|=q;A(next,left+b)|=q;A(next,left+c)|=q;
+        A(next,right+x)|=r;A(next,right+y)|=r;A(next,right+z)|=r;
+    }
+    [MethodImpl(Hot)]
+    static void Edges()
+    {
+        Array.Clear(next);
+        for(int y=1;y<=n;y++)
+        {
+            int m=y*21+y/3+1;
+            int up=Up(m),down=Down(m),far=Down(down);
+            for(int j=0;j<n;j++)
+            {
+                int i=m+j,a=A(board,i-1),b=A(board,i),c=A(board,i+1);
+                int p=A(board,up+j),q=A(board,down+j);
+                if(j+1<n)Link(b,c,a,p,q,A(board,i+2),A(board,up+j+1),A(board,down+j+1));
+                if(y<n)Link(b,q,a,p,c,A(board,down+j-1),A(board,down+j+1),A(board,far+j));
+            }
+        }
+    }
+    [MethodImpl(Inline)]
+    static bool Valid(int lo,int hi)
+    {
+        for(int i=hi;i>=lo;i--)if(!Present(A(windows,i)))return false;
+        return true;
+    }
+
+    [MethodImpl(Hot)]
+    static bool Path(int pos,int i,int step,int rem)
+    {
+        if(rem==1)return true;
+        if(--limit<0)return false;
+        int j=i+step,v=A(digits,j),a=Up(pos),b=Down(pos);
+        A(board,pos)=10;
+        bool ok=(A(board,pos+1)==v && Path(pos+1,j,step,rem-1))||
+                (A(board,pos-1)==v && Path(pos-1,j,step,rem-1))||
+                (A(board,a)==v && Path(a,j,step,rem-1))||
+                (A(board,b)==v && Path(b,j,step,rem-1));
+        A(board,pos)=A(digits,i);
+        return ok;
+    }
+    [MethodImpl(Hot)]
+    static bool Narrow(int id,int off,int len)
+    {
+        bool flip=count[digits[off]]>count[digits[off+len-1]];
+        int start=flip?off+len-1:off,step=flip?-1:1;
+        int d=digits[start];
+        limit=len*9+80;
+        for(int w=0;w<8;w++)for(ulong x=Lane(mask,d,w);x!=0;x&=x-1)
+        {
+            if(Path(64*w+BitOperations.TrailingZeroCount(x),start,step,len))return true;
+            if(limit<0)return Test(id,off,len);
+        }
+        return false;
+    }
+
+    static readonly ulong[] bits=new ulong[10], smallPath=new ulong[50];
+    [MethodImpl(Inline)]
+    static ulong Step(ulong x)=>(x<<1)|(x>>1)|(x<<8)|(x>>8);
+    [MethodImpl(Hot)]
+    static bool TinySearch(ulong options,int i,int len,ulong taken)
+    {
+        if(i+1==len)return options!=0;
+        for(;options!=0;options&=options-1)
+        {
+            ulong t=options&(~options+1);
+            ulong next=Step(t)&smallPath[i+1]&~taken;
+            if(next!=0&&TinySearch(next,i+1,len,taken|t))return true;
+        }
+        return false;
+    }
+    [MethodImpl(Hot)]
+    static void Small()
+    {
+        Array.Clear(bits);
+        for(int y=0;y<n;y++)
+        {
+            while(src[p]<=32)p++;
+            for(int j=0;j<n;j++)bits[src[p++]-48]|=1UL<<(y*8+j);
+        }
+        int words=Math.Min((nf+63)>>6,4);
+        for(int j=0;j<words;j++)live[j]=ulong.MaxValue;
+        for(int d=0;d<10;d++)
+        {
+            int k=(d*128+BitOperations.PopCount(bits[d]))*Words;
+            for(int j=0;j<words;j++)live[j]&=freq[k+j];
+        }
+        for(int w=0;w<words;w++)for(ulong a=live[w];a!=0;a&=a-1)
+        {
+            int id=w*64+BitOperations.TrailingZeroCount(a),l=length[id],o=id*Stride;
+            ulong x=smallPath[l-1]=bits[digits[o+l-1]];
+            for(int j=l-2;j>=0&&x!=0;j--)x=smallPath[j]=Step(x)&bits[digits[o+j]];
+            if(x!=0&&(simple[id]||TinySearch(x,0,l,0)))hits[found++]=id;
+        }
+    }
+
+    [MethodImpl(Inline)]
+    static void Rotate(V x, out V left,out V right)
+    {
+        if(Vector512.IsHardwareAccelerated)
+        {
+            left=Vector512.Shuffle(x,Vector512.Create(7UL,0UL,1UL,2UL,3UL,4UL,5UL,6UL));
+            right=Vector512.Shuffle(x,Vector512.Create(1UL,2UL,3UL,4UL,5UL,6UL,7UL,0UL));return;
+        }
+        if(Avx2.IsSupported)
+        {
+            var a=x.GetLower().AsByte();var b=x.GetUpper().AsByte();
+            var c=Avx2.Permute2x128(b,a,0x21);var d=Avx2.Permute2x128(a,b,0x21);
+            left=Vector512.Create(Avx2.AlignRight(a,c,8),Avx2.AlignRight(b,d,8)).AsUInt64();
+            right=Vector512.Create(Avx2.AlignRight(d,a,8),Avx2.AlignRight(c,b,8)).AsUInt64();return;
+        }
+        left=Vector512.Create(x[7],x[0],x[1],x[2],x[3],x[4],x[5],x[6]);
+        right=Vector512.Create(x[1],x[2],x[3],x[4],x[5],x[6],x[7],x[0]);
+    }
+
+    // Three rows of 21 bits per 64-bit lane; the empty column and the
+    // extra bit in each lane prevent horizontal row-wrap.
+    [MethodImpl(Inline)]
+    static V Spread(V x)
+    {
+        Rotate(x,out var left,out var right);
+        return ((x<<1)|(x>>1))|((x<<21)|(left>>42))|((x>>21)|(right<<42));
+    }
+    [MethodImpl(Inline)]
+    static bool Nonzero(V x)=>x!=V.Zero;
+    [MethodImpl(Inline)]
+    static bool Match4(int k)=>!Vector512.IsHardwareAccelerated?Present(k):Nonzero(A(half,k&255)&A(origin,k>>8));
+    [MethodImpl(Inline)]
+    static bool Match5(int k)=>Nonzero(A(half,k&255)&A(half,(k>>8)&255)&A(mask,k>>16));
+    [MethodImpl(Inline)]
+    static ref ulong Lane(V[] a,int i,int j)=>ref Unsafe.Add(ref Unsafe.As<V,ulong>(ref A(a,i)),j);
+    [MethodImpl(Inline)]
+    static bool Can(int j,int pos)=>((Lane(reach,j,pos>>6)>>pos)&1)!=0;
+    [MethodImpl(Inline)]
+    static int Up(int i)=>i-21-((i&63)<21?1:0);
+    [MethodImpl(Inline)]
+    static int Down(int i)=>i+21+((i&63)>=42?1:0);
+
+    [MethodImpl(Hot)]
+    static int Masks()
+    {
+        Array.Fill(board,(byte)10);
+        for(int y=1;y<=n;y++)
+        {
+            int start=y*21+y/3+1;
+            while(src[p]<=32)p++;
+            for(int x=0;x<n;x++)A(board,start+x)=(byte)(A(src,p+x)-48);
+            p+=n;
+        }
+        if(Vector512.IsHardwareAccelerated)
+        {
+            for(int j=0;j<8;j++)
+            {
+                var a=Vector512.LoadUnsafe(ref A(board,j<<6));
+                for(int d=0;d<10;d++)
+                    Lane(mask,d,j)=Vector512.ExtractMostSignificantBits(Vector512.Equals(a,Vector512.Create((byte)d)));
+            }
+        }
+        else
+        {
+            Array.Clear(mask);
+            for(int i=0;i<512;i++)if(board[i]<10)Lane(mask,board[i],i>>6)|=1UL<<i;
+        }
+        V a0=V.AllBitsSet,a1=a0,a2=a0,a3=a0;
+        for(int d=0;d<10;d++)
+        {
+            int cnt=0;for(int z=0;z<8;z++)cnt+=BitOperations.PopCount(Lane(mask,d,z));
+            count[d]=cnt;
+            int k=(d*128+Math.Min(cnt,127))*Words;
+            a0&=Vector512.LoadUnsafe(ref A(freq,k));a1&=Vector512.LoadUnsafe(ref A(freq,k+8));
+            a2&=Vector512.LoadUnsafe(ref A(freq,k+16));a3&=Vector512.LoadUnsafe(ref A(freq,k+24));
+            V x=A(mask,d);
+            Rotate(x,out var left,out var right);
+            V h=x<<1,b=x>>1,c=(x<<21)|(left>>42),e=(x>>21)|(right<<42);
+            A(halo,d)=h|b|c|e; A(twice,d)=((h|b)&(c|e))|(h&b)|(c&e);
+        }
+        a0.StoreUnsafe(ref A(live,0));a1.StoreUnsafe(ref A(live,8));a2.StoreUnsafe(ref A(live,16));a3.StoreUnsafe(ref A(live,24));
+        int total=0;for(int j=0;j<Words;j++)total+=BitOperations.PopCount(live[j]);return total;
+    }
+    [MethodImpl(Hot)]
+    static void Filter(int count)
+    {
+        if(!Vector512.IsHardwareAccelerated)Edges();
+        else for(int d=0;d<10;d++)
+        {
+            V x=A(halo,d),y=A(twice,d);
+            for(int b=0;b<10;b++)
+            {
+                int k=d*10+b;
+                V a=x&A(mask,b),h=y&A(mask,b);
+                A(origin,k)=a; A(origin,k+100)=h;
+                A(half,k)=Spread(a); A(half,k+100)=Spread(h);
+            }
+        }
+        int cap=Math.Min(ProbeCount,count<200?96:count<600?216:ProbeCount);
+        V a0=V.Zero,a1=a0,a2=a0,a3=a0;
+        for(int k=0;k<cap;k+=3)
+        {
+            int bad=(Match4(A(key,k))?0:1)|(Match4(A(key,k+1))?0:2)|(Match4(A(key,k+2))?0:4);
+            int j=((k/3)*8+bad)*Words;
+            a0|=Vector512.LoadUnsafe(ref A(rejects,j));
+            a1|=Vector512.LoadUnsafe(ref A(rejects,j+8));
+            a2|=Vector512.LoadUnsafe(ref A(rejects,j+16));
+            a3|=Vector512.LoadUnsafe(ref A(rejects,j+24));
+        }
+        (Vector512.LoadUnsafe(ref A(live,0))&~a0).StoreUnsafe(ref A(live,0));
+        (Vector512.LoadUnsafe(ref A(live,8))&~a1).StoreUnsafe(ref A(live,8));
+        (Vector512.LoadUnsafe(ref A(live,16))&~a2).StoreUnsafe(ref A(live,16));
+        (Vector512.LoadUnsafe(ref A(live,24))&~a3).StoreUnsafe(ref A(live,24));
+    }
+    [MethodImpl(Hot)]
+    static void Large()
+    {
+        int total=Masks();
+        bool filtering=total>64;
+        if(filtering)Filter(total);
+        for(int w=0;w<Words;w++)for(ulong a=live[w];a!=0;a&=a-1)
+        {
+            int id=w*64+BitOperations.TrailingZeroCount(a),m=length[id],o=id*Stride;
+            if(m<=3)
+            {
+                bool ok=m==1 || (m==2?Nonzero(A(mask,digits[o])&A(halo,digits[o+1])):
+                    Nonzero(A(halo,digits[o])&A(mask,digits[o+1])&A(halo,digits[o+2])));
+                if(ok)hits[found++]=id;
+                continue;
+            }
+            if(!Vector512.IsHardwareAccelerated)
+            {
+                if(filtering&&!Valid(o+3,o+m-1))continue;
+                if((filtering&&m==4)||Narrow(id,o,m))hits[found++]=id;
+                continue;
+            }
+            if(filtering)
+            {
+                if(m==4){if(Match4(pivot[id]))hits[found++]=id;continue;}
+                if(!Match5(pivot[id]))continue;
+                if(m>=8 && !Match5(second[id]))continue;
+                if(m==5&&simple[id]){hits[found++]=id;continue;}
+            }
+            if(Test(id,o,m))hits[found++]=id;
+        }
+    }
+
+    static int stop;
+    [MethodImpl(Inline)]
+    static bool Try(int j,int p)
+    {
+        if(!Can(j,p))return false;
+        int word=p>>6;ulong bit=1UL<<p;
+        if((A(used,word)&bit)!=0||limit<0)return false;
+        A(used,word)|=bit;
+        bool ok=Search(j,p);
+        A(used,word)^=bit;
+        return ok;
+    }
+    [MethodImpl(Hot)]
+    static bool Search(int j,int p)
+    {
+        if(j==stop)return true;
+        if(--limit<0)return false;
+        j++;
+        return Try(j,p+1)||Try(j,p-1)||Try(j,Down(p))||Try(j,Up(p));
+    }
+    [MethodImpl(Hot)]
+    static bool Test(int id,int off,int len)
+    {
+        int f=digits[off],e=digits[off+len-1];
+        bool reverse=count[f]>count[e];
+        int delta=reverse?1:-1,ix=reverse?off:off+len-1;
+        V a=A(mask,A(digits,ix));
+        stop=len-1;
+        A(reach,stop)=a;
+        for(int j=len-2;j>=0;j--)
+        {
+            ix+=delta;
+            a=Spread(a)&A(mask,A(digits,ix));
+            if(!Nonzero(a))return false;
+            A(reach,j)=a;
+        }
+        if(simple[id])return true;
+        limit=len*5+64;
+        for(int z=0;z<8;z++)for(ulong x=Lane(reach,0,z);x!=0;x&=x-1)
+        {
+            int p=(z<<6)+BitOperations.TrailingZeroCount(x);
+            if(Try(0,p))return true;
+            if(limit<0)return Exact(len);
+        }
+        return false;
+    }
+
+    // Exact fallback. A reason is a subset of the occupied cells which
+    // alone blocks every continuation from (layer,cell). Unlike hashing
+    // a path, these certificates are reusable across unrelated prefixes.
+    static V[] original,why;
+    static int[] stamp;
+    static int round;
+    static V checks;
+    static bool One(V a,out int p)
+    {
+        p=-1;ref ulong b=ref Unsafe.As<V,ulong>(ref a);
+        for(int i=0;i<8;i++)
+        {
+            ulong x=Unsafe.Add(ref b,i);
+            if(x==0)continue;
+            if(p>=0||(x&(x-1))!=0)return false;
+            p=(i<<6)+BitOperations.TrailingZeroCount(x);
+        }
+        return p>=0;
+    }
+    static bool Tighten(int len)
+    {
+        V forced=V.Zero;
+        bool changed;
+        do
+        {
+            changed=false;
+            V single=V.Zero;
+            for(int i=0;i<len;i++)
+            {
+                V x=reach[i];
+                if(i!=0)x&=Spread(reach[i-1]);
+                if(!One(reach[i],out _))x&=~forced;
+                if(!Nonzero(x))return false;
+                if(x!=reach[i]){changed=true;reach[i]=x;}
+                if(One(x,out _))
+                {
+                    if(Nonzero(x&single))return false;
+                    single|=x;
+                }
+            }
+            forced=single;
+            for(int i=len-2;i>=0;i--)
+            {
+                V x=reach[i]&Spread(reach[i+1]);
+                if(!Nonzero(x))return false;
+                if(x!=reach[i]){changed=true;reach[i]=x;}
+            }
+        }while(changed);
+        return true;
+    }
+    static int[] assigned,seen;
+    static int searchId;
+    static bool Assign(int layer)
+    {
+        for(int i=0;i<8;i++)for(ulong x=Lane(reach,layer,i);x!=0;x&=x-1)
+        {
+            int p=64*i+BitOperations.TrailingZeroCount(x);
+            if(seen[p]==searchId)continue;
+            seen[p]=searchId;
+            if(assigned[p]<0||Assign(assigned[p])){assigned[p]=layer;return true;}
+        }
+        return false;
+    }
+    static bool Match(int len)
+    {
+        Array.Fill(assigned,-1);
+        for(int j=0;j<len;j++){searchId++;if(!Assign(j))return false;}
+        return true;
+    }
+    [MethodImpl(Hot)]
+    static bool Branch(int j,int cell,V prefix,out V reason)
+    {
+        reason=V.Zero;if(j==stop)return true;
+        int key=(j<<9)+cell;
+        if(stamp[key]==round&&!Nonzero(why[key]&~prefix)){reason=why[key];return false;}
+        V bit=V.Zero;Unsafe.Add(ref Unsafe.As<V,ulong>(ref bit),cell>>6)=1UL<<cell;
+        V all=Spread(bit)&reach[j+1];
+        V bad=all&prefix;
+        if((j&7)==0&&stop-j>5)
+        {
+            V path=all,culprits=bad;
+            for(int k=j+1;k<=stop;k++)
+            {
+                if(k>j+1)path=Spread(path)&reach[k];
+                culprits|=path&prefix;
+                path&=~prefix;
+                if(!Nonzero(path)){reason=why[key]=culprits;stamp[key]=round;return false;}
+            }
+        }
+        V allowed=all&~prefix;
+        for(int k=0;k<8;k++)
+        {
+            ulong x=Unsafe.Add(ref Unsafe.As<V,ulong>(ref allowed),k);
+            for(;x!=0;x&=x-1)
+            {
+                int next=k*64+BitOperations.TrailingZeroCount(x);
+                V choice=V.Zero;
+                Unsafe.Add(ref Unsafe.As<V,ulong>(ref choice),k)=1UL<<next;
+                if(Branch(j+1,next,prefix|choice,out V sub))return true;
+                bad|=sub&~choice;
+            }
+        }
+        reason=why[key]=bad;stamp[key]=round;return false;
+    }
+    static bool Exact(int len)
+    {
+        if(original==null)
+        {
+            original=new V[400];why=new V[400*512];stamp=new int[400*512];
+            assigned=new int[512];seen=new int[512];
+            for(int y=1;y<=20;y++)for(int x=1;x<=20;x++)if(((x+y)&1)==0)
+            {
+                int pos=y*21+y/3+x;
+                Unsafe.Add(ref Unsafe.As<V,ulong>(ref checks),pos>>6)|=1UL<<pos;
+            }
+        }
+        Array.Copy(reach,original,len);
+        for(int parity=0;parity<2;parity++)
+        {
+            for(int j=0;j<len;j++)reach[j]=original[j]&(((j+parity)&1)==0?checks:~checks);
+            if(!Tighten(len)||!Match(len))continue;
+            round++;
+            for(int i=0;i<8;i++)for(ulong z=Lane(reach,0,i);z!=0;z&=z-1)
+            {
+                int p=64*i+BitOperations.TrailingZeroCount(z);
+                V bit=V.Zero;Unsafe.Add(ref Unsafe.As<V,ulong>(ref bit),i)=1UL<<p;
+                if(Branch(0,p,bit,out _))return true;
+            }
+        }
+        return false;
+    }
+}
